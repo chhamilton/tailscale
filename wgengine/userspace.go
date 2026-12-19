@@ -271,16 +271,14 @@ type Config struct {
 	// the callee needs to retain it.
 	OnDERPRecv func(regionID tailcfg.DERPRegionID, src key.NodePublic, pkt []byte) (handled bool)
 
-	// TestOnlyPacketListener, if non-nil, creates magicsock's UDP sockets
-	// instead of the OS. It's for tests that run the engine on an
-	// in-memory network, such as [tailscale.com/net/memnet.Network], in a
-	// [testing/synctest] bubble. See
-	// [magicsock.Options.TestOnlyPacketListener].
-	TestOnlyPacketListener nettype.PacketListener
+	// PacketListener, if non-nil, creates magicsock's UDP sockets instead of
+	// the OS. See [magicsock.Options.PacketListener].
+	PacketListener nettype.PacketListener
 
 	// TestOnlyDERPDialer, if non-nil, dials magicsock's TCP connections to
-	// DERP servers instead of the OS. It's the TCP counterpart to
-	// TestOnlyPacketListener. See [magicsock.Options.TestOnlyDERPDialer].
+	// DERP servers instead of the OS. It's for tests that run DERP over an
+	// in-memory network alongside PacketListener. See
+	// [magicsock.Options.TestOnlyDERPDialer].
 	TestOnlyDERPDialer netx.DialFunc
 }
 
@@ -459,8 +457,9 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error) 
 		ForceDiscoKey:  conf.ForceDiscoKey,
 		OnDERPRecv:     conf.OnDERPRecv,
 
-		TestOnlyPacketListener: conf.TestOnlyPacketListener,
-		TestOnlyDERPDialer:     conf.TestOnlyDERPDialer,
+		PacketListener: conf.PacketListener,
+
+		TestOnlyDERPDialer: conf.TestOnlyDERPDialer,
 	}
 	var err error
 	e.magicConn, err = magicsock.NewConn(magicsockOpts)

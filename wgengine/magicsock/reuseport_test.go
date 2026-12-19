@@ -62,7 +62,7 @@ func TestUDPSocketsOne(t *testing.T) {
 			}
 			c, _ := newTestConnAndRegistry(t, func(o *Options) {
 				o.UDPSockets = tt.sockets
-				o.TestOnlyPacketListener = tt.listener
+				o.PacketListener = tt.listener
 			})
 
 			if got := c.pconn4.group.bound; got != 1 {
