@@ -23,6 +23,7 @@ import (
 	"tailscale.com/net/stun/stuntest"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstest/nettest"
+	"tailscale.com/types/nettype"
 )
 
 func newTestClient(t testing.TB) *Client {
@@ -1424,5 +1425,46 @@ func TestRegionLatencyCompare(t *testing.T) {
 				t.Errorf("got %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+type recordingPacketListener struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+var _ nettype.PacketListener = (*recordingPacketListener)(nil)
+
+func (l *recordingPacketListener) ListenPacket(_ context.Context, network, address string) (net.PacketConn, error) {
+	l.mu.Lock()
+	l.calls = append(l.calls, network+" "+address)
+	l.mu.Unlock()
+	return nil, net.ErrClosed
+}
+
+func TestGetReportUsesPacketListenerForIPv6Probe(t *testing.T) {
+	c := newTestClient(t)
+	ln := &recordingPacketListener{}
+	c.PacketListener = ln
+	c.SkipExternalNetwork = true
+
+	dm := &tailcfg.DERPMap{Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
+		1: {
+			RegionID: 1,
+			Nodes: []*tailcfg.DERPNode{{
+				Name:     "1a",
+				RegionID: 1,
+				HostName: "derp.example.invalid",
+			}},
+		},
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer cancel()
+	_, _ = c.GetReport(ctx, dm, &GetReportOpts{OnlySTUN: true})
+
+	ln.mu.Lock()
+	defer ln.mu.Unlock()
+	if !slices.Contains(ln.calls, "udp6 [::1]:0") {
+		t.Fatalf("PacketListener calls = %v; want udp6 [::1]:0", ln.calls)
 	}
 }

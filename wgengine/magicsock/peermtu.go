@@ -85,7 +85,7 @@ func (c *Conn) PeerMTUEnabled() bool {
 // If the PMTUD settings changed, it resets the endpoint state so that it will
 // re-probe path MTUs to this peer.
 func (c *Conn) UpdatePMTUD() {
-	if !hasUDPTransport {
+	if !hasUDPTransport || !c.canUseUDP() {
 		return
 	}
 	if debugPMTUD() {

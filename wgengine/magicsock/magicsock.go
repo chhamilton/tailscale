@@ -683,7 +683,7 @@ func NewConn(opts Options) (*Conn, error) {
 	}
 	c.eventBus = opts.EventBus
 	c.port.Store(uint32(opts.Port))
-	if canShareUDPPort && hasUDPTransport && opts.PacketListener == nil && !debugAlwaysDERP() {
+	if canShareUDPPort && hasUDPTransport && runtime.GOOS != "js" && opts.PacketListener == nil && !debugAlwaysDERP() {
 		c.udpSockets = max(opts.UDPSockets, 1)
 	}
 	c.controlKnobs = opts.ControlKnobs
@@ -758,6 +758,7 @@ func NewConn(opts Options) (*Conn, error) {
 		Logf:                logger.WithPrefix(c.logf, "netcheck: "),
 		NetMon:              c.netMon,
 		SendPacket:          c.sendUDPNetcheck,
+		PacketListener:      c.packetListener,
 		SkipExternalNetwork: inTest(),
 		PortMapper:          c.portMapper,
 		UseDNSCache:         true,
@@ -768,7 +769,7 @@ func NewConn(opts Options) (*Conn, error) {
 		c.homeDERPGauge = opts.Metrics.NewGauge("tailscaled_home_derp_region_id", "DERP region ID of this node's home relay server")
 	}
 
-	if hasUDPTransport {
+	if hasUDPTransport && c.canUseUDP() {
 		if d4, err := c.listenRawDisco("ip4"); err == nil {
 			c.logf("[v1] using BPF disco receiver for IPv4")
 			c.closeDisco4 = d4
@@ -971,7 +972,7 @@ func (c *Conn) updateEndpoints(why string) {
 		c.muCond.Broadcast()
 	}()
 	c.dlogf("[v1] magicsock: starting endpoint update (%s)", why)
-	if hasUDPTransport && c.noV4Send.Load() && !c.onlyTCP443.Load() && !hostinfo.IsInVM86() {
+	if hasUDPTransport && c.canUseUDP() && c.noV4Send.Load() && !c.onlyTCP443.Load() && !hostinfo.IsInVM86() {
 		c.mu.Lock()
 		closed := c.closed
 		c.mu.Unlock()
@@ -1335,18 +1336,10 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 		return nil, err
 	}
 
-	if runtime.GOOS == "js" {
-		// TODO(bradfitz): why does control require an
-		// endpoint? Otherwise it doesn't stream map responses
-		// back.
-		return []tailcfg.Endpoint{
-			{
-				Addr: netip.MustParseAddrPort("[fe80:123:456:789::1]:12345"),
-				Type: tailcfg.EndpointLocal,
-			},
-		}, nil
-	}
-	if !hasUDPTransport {
+	if !hasUDPTransport || !c.canUseUDP() {
+		if runtime.GOOS == "js" {
+			return dummyJSEndpoints(), nil
+		}
 		// Peers can only reach us over DERP, so we have no endpoints to
 		// advertise.
 		return nil, nil
@@ -1488,7 +1481,22 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 	//
 	// Despite this sorting, though, clients since 0.100 haven't relied
 	// on the sorting order for any decisions.
+	if runtime.GOOS == "js" && len(eps) == 0 {
+		return dummyJSEndpoints(), nil
+	}
 	return eps, nil
+}
+
+func dummyJSEndpoints() []tailcfg.Endpoint {
+	// TODO(bradfitz): why does control require an
+	// endpoint? Otherwise it doesn't stream map responses
+	// back.
+	return []tailcfg.Endpoint{
+		{
+			Addr: netip.MustParseAddrPort("[fe80:123:456:789::1]:12345"),
+			Type: tailcfg.EndpointLocal,
+		},
+	}
 }
 
 // localEndpointAddrPorts pairs each IPv4 address in ips with port4 and each
@@ -1542,11 +1550,10 @@ func endpointSetsEqual(x, y []tailcfg.Endpoint) bool {
 
 // LocalPort returns the current IPv4 listener's port number.
 func (c *Conn) LocalPort() uint16 {
-	if runtime.GOOS == "js" {
+	if runtime.GOOS == "js" && (!hasUDPTransport || !c.canUseUDP()) {
 		return 12345
 	}
-	laddr := c.pconn4.LocalAddr()
-	return uint16(laddr.Port)
+	return c.pconn4.Port()
 }
 
 var errNetworkDown = errors.New("magicsock: network down")
@@ -1608,7 +1615,7 @@ func (c *Conn) SendTo(flow int, buffs [][]byte, ep conn.Endpoint, offset int) (e
 		// A [*lazyEndpoint] may end up on this TX codepath when wireguard-go is
 		// deemed "under handshake load" and ends up transmitting a cookie reply
 		// using the received [conn.Endpoint] in [device.SendHandshakeCookie].
-		if !hasUDPTransport {
+		if !hasUDPTransport || !c.canUseUDP() {
 			return errNoUDP
 		}
 		if ep.src.ap.Addr().Is6() {
@@ -1638,12 +1645,20 @@ var errNoUDP = errors.New("no UDP available on platform")
 
 // hasUDPTransport is whether this build can send and receive UDP packets to
 // and from peers. It's false when the "udptransport" feature is omitted from
-// the build or when the platform has no UDP sockets at all, in which case all
-// peer traffic is relayed over DERP.
-const hasUDPTransport = buildfeatures.HasUDPTransport && runtime.GOOS != "js"
+// the build, in which case all peer traffic is relayed over DERP. On js/wasm,
+// UDP also requires a non-nil Options.PacketListener; callers pair this
+// compile-time constant with (*Conn).canUseUDP so dead-code elimination still
+// strips UDP paths under ts_omit_udptransport.
+const hasUDPTransport = buildfeatures.HasUDPTransport
+
+// canUseUDP reports whether this Conn can send and receive UDP packets to and
+// from peers. On js/wasm it returns false unless Options.PacketListener is set.
+func (c *Conn) canUseUDP() bool {
+	return hasUDPTransport && (runtime.GOOS != "js" || c.packetListener != nil)
+}
 
 func (c *Conn) sendUDPBatch(flow int, addr epAddr, buffs [][]byte, offset int) (sent bool, err error) {
-	if !hasUDPTransport {
+	if !hasUDPTransport || !c.canUseUDP() {
 		return false, errNoUDP
 	}
 	isIPv6 := false
@@ -1673,7 +1688,7 @@ func (c *Conn) sendUDPBatch(flow int, addr epAddr, buffs [][]byte, offset int) (
 // sendUDP sends UDP packet b to ipp.
 // See sendAddr's docs on the return value meanings.
 func (c *Conn) sendUDP(ipp netip.AddrPort, b []byte, isDisco bool, isGeneveEncap bool) (sent bool, err error) {
-	if !hasUDPTransport {
+	if !hasUDPTransport || !c.canUseUDP() {
 		return false, errNoUDP
 	}
 	sent, err = c.sendUDPStd(ipp, b)
@@ -1750,7 +1765,7 @@ func (c *Conn) maybeRebind(reason string) {
 // returns errors.ErrUnsupported if the client is explicitly configured to only
 // send data over TCP port 443 and/or we're running on wasm.
 func (c *Conn) sendUDPNetcheck(b []byte, addr netip.AddrPort) (int, error) {
-	if !hasUDPTransport || c.onlyTCP443.Load() {
+	if !hasUDPTransport || !c.canUseUDP() || c.onlyTCP443.Load() {
 		return 0, errors.ErrUnsupported
 	}
 	switch {
@@ -2770,7 +2785,7 @@ func (c *Conn) handlePingLocked(dm *disco.Ping, src epAddr, di *discoInfo, derpN
 	// reliant on DERP call-me-maybe to establish the disco<>node
 	// mapping, and on subsequent disco handlePongConnLocked to establish
 	// the IP:port<>disco mapping.
-	if hasUDPTransport && !isDerp {
+	if hasUDPTransport && c.canUseUDP() && !isDerp {
 		if nk, ok := c.unambiguousNodeKeyOfPingLocked(dm, di.discoKey, derpNodeSrc); ok {
 			c.peerMap.setNodeKeyForEpAddr(src, nk)
 		}
@@ -2793,7 +2808,7 @@ func (c *Conn) handlePingLocked(dm *disco.Ping, src epAddr, di *discoInfo, derpN
 		if _, ok := c.peerMap.endpointForNodeKey(derpNodeSrc); ok {
 			numNodes = 1
 		}
-	} else if !hasUDPTransport {
+	} else if !hasUDPTransport || !c.canUseUDP() {
 		c.logf("[unexpected] got disco ping over UDP from %v without UDP support", src)
 		return
 	} else {
@@ -3258,7 +3273,7 @@ func (c *Conn) setNetworkMapInternal(self tailcfg.NodeView, peers []tailcfg.Node
 		c.initializedAt = mono.Now() // the netmap is being reset
 	}
 	initializedAt := c.initializedAt
-	if hasUDPTransport && runtime.GOOS == "linux" && c.controlKnobs != nil {
+	if hasUDPTransport && c.canUseUDP() && runtime.GOOS == "linux" && c.controlKnobs != nil {
 		curGRO = c.controlKnobs.DisableUDPGRO.Load()
 		curGSO = c.controlKnobs.DisableUDPGSO.Load()
 		if curGRO != c.appliedDisableUDPGRO || curGSO != c.appliedDisableUDPGSO {
@@ -3754,7 +3769,7 @@ const (
 // opened within [Conn.Open].
 // It is empty when there is no UDP transport.
 func (c *Conn) udpReceiveConfigs() []udpReceiveConfig {
-	if !hasUDPTransport {
+	if !hasUDPTransport || !c.canUseUDP() {
 		return nil
 	}
 	var cs []udpReceiveConfig
@@ -4073,7 +4088,7 @@ func (c *Conn) bindSocket(ruc *RebindingUDPConn, network string, curPortFate cur
 		return net.ErrClosed
 	}
 
-	if !hasUDPTransport {
+	if !hasUDPTransport || !c.canUseUDP() {
 		ruc.setConnLocked(nil, c.udpSockets, "", c.controlKnobs)
 		return nil
 	}
@@ -4303,7 +4318,7 @@ func (c *Conn) UpdateNetmapDelta(muts []netmap.NodeMutation) {
 		case netmap.NodeMutationDERPHome:
 			ep.setDERPHome(uint16(m.DERPRegion))
 		case netmap.NodeMutationEndpoints:
-			if !hasUDPTransport {
+			if !hasUDPTransport || !c.canUseUDP() {
 				continue
 			}
 			ep.mu.Lock()
@@ -4444,7 +4459,7 @@ const indexSentinelDeleted = -1
 // getPinger lazily instantiates a pinger and returns it, if it was
 // already instantiated it returns the existing one.
 func (c *Conn) getPinger() *ping.Pinger {
-	if !hasUDPTransport {
+	if !hasUDPTransport || !c.canUseUDP() {
 		return nil
 	}
 	return c.wgPinger.Get(func() *ping.Pinger {

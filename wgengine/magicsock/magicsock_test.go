@@ -2014,7 +2014,7 @@ func (c *fakeLocalAddrConn) LocalAddr() net.Addr {
 }
 
 func TestDetermineEndpointsLocalPorts(t *testing.T) {
-	if !hasUDPTransport {
+	if !hasUDPTransport || runtime.GOOS == "js" {
 		t.Skip("UDP transport disabled")
 	}
 	ipnet := func(cidr string) *net.IPNet {
@@ -5881,4 +5881,50 @@ func TestLowOrderDiscoKey(t *testing.T) {
 			t.Error("low-order disco key was installed in peerMap on UpsertPeer")
 		}
 	})
+}
+
+func TestCanUseUDPAndNetcheckPacketListener(t *testing.T) {
+	bus := eventbustest.NewBus(t)
+	c, err := NewConn(Options{
+		Logf:              t.Logf,
+		NetMon:            netmon.NewStatic(),
+		EventBus:          bus,
+		HealthTracker:     health.NewTracker(bus),
+		Metrics:           new(usermetric.Registry),
+		DisablePortMapper: true,
+		EndpointsFunc:     func([]tailcfg.Endpoint) {},
+	})
+	if err != nil {
+		t.Fatalf("NewConn without PacketListener: %v", err)
+	}
+	t.Cleanup(func() { c.Close() })
+	if got, want := c.canUseUDP(), buildfeatures.HasUDPTransport && runtime.GOOS != "js"; got != want {
+		t.Fatalf("canUseUDP() without PacketListener = %v; want %v", got, want)
+	}
+	if c.netChecker.PacketListener != nil {
+		t.Fatalf("netChecker.PacketListener = %v; want nil", c.netChecker.PacketListener)
+	}
+
+	ln := localhostListener{}
+	c2, err := NewConn(Options{
+		Logf:              t.Logf,
+		NetMon:            netmon.NewStatic(),
+		EventBus:          bus,
+		HealthTracker:     health.NewTracker(bus),
+		Metrics:           new(usermetric.Registry),
+		DisablePortMapper: true,
+		PacketListener:    ln,
+		EndpointsFunc:     func([]tailcfg.Endpoint) {},
+	})
+	if err != nil {
+		t.Fatalf("NewConn with PacketListener: %v", err)
+	}
+	t.Cleanup(func() { c2.Close() })
+
+	if got, want := c2.canUseUDP(), buildfeatures.HasUDPTransport; got != want {
+		t.Fatalf("canUseUDP() with PacketListener = %v; want %v", got, want)
+	}
+	if c2.netChecker.PacketListener != ln {
+		t.Fatalf("netChecker.PacketListener = %T; want %T", c2.netChecker.PacketListener, ln)
+	}
 }

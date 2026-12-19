@@ -15,7 +15,6 @@ import (
 	"net"
 	"net/netip"
 	"reflect"
-	"runtime"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -578,7 +577,7 @@ func (de *endpoint) initFakeUDPAddr() {
 // Conn.noteRecvActivity no more than once every 10s, returning true if it
 // was called, otherwise false.
 func (de *endpoint) noteRecvActivity(src epAddr, now mono.Time) bool {
-	if !hasUDPTransport {
+	if !hasUDPTransport || !de.c.canUseUDP() {
 		// Nothing to track; src is always our DERP home.
 	} else if de.isWireguardOnly {
 		de.mu.Lock()
@@ -640,7 +639,7 @@ func (de *endpoint) addrForSendLocked(now mono.Time, forceMirror bool) (udpAddr 
 		return udpAddr, netip.AddrPort{}, false
 	}
 
-	if hasUDPTransport && de.isWireguardOnly {
+	if hasUDPTransport && de.c.canUseUDP() && de.isWireguardOnly {
 		// If the endpoint is wireguard-only, we don't have a DERP
 		// address to send to, so we have to send to the UDP address.
 		udpAddr, shouldPing := de.addrForWireGuardSendLocked(now)
@@ -964,7 +963,7 @@ func (de *endpoint) discoverUDPRelayPathsLocked(now mono.Time) {
 // wantUDPRelayPathDiscoveryLocked reports whether we should kick off UDP relay
 // path discovery.
 func (de *endpoint) wantUDPRelayPathDiscoveryLocked(now mono.Time) bool {
-	if runtime.GOOS == "js" {
+	if !hasUDPTransport || !de.c.canUseUDP() {
 		return false
 	}
 	if !de.c.relayManager.hasPeerRelayServers.Load() {
@@ -1005,7 +1004,7 @@ func (de *endpoint) wantUDPRelayPathDiscoveryLocked(now mono.Time) bool {
 //
 // de.mu must be held.
 func (de *endpoint) wantFullPingLocked(now mono.Time) bool {
-	if runtime.GOOS == "js" {
+	if !hasUDPTransport || !de.c.canUseUDP() {
 		return false
 	}
 	if !de.bestAddr.isDirect() || de.lastFullPing.IsZero() {
@@ -1025,7 +1024,7 @@ func (de *endpoint) wantFullPingLocked(now mono.Time) bool {
 
 func (de *endpoint) noteTxActivityExtTriggerLocked(now mono.Time) {
 	de.lastSendExt = now
-	if hasUDPTransport && de.heartBeatTimer == nil && !de.heartbeatDisabled {
+	if hasUDPTransport && de.c.canUseUDP() && de.heartBeatTimer == nil && !de.heartbeatDisabled {
 		de.heartBeatTimer = time.AfterFunc(heartbeatInterval, de.heartbeat)
 	}
 }
@@ -1120,7 +1119,7 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
 	now := mono.Now()
 	udpAddr, derpAddr, startWGPing := de.addrForSendLocked(now, forceMirror)
 
-	if !hasUDPTransport {
+	if !hasUDPTransport || !de.c.canUseUDP() {
 		// There are no UDP paths to discover; everything goes over DERP.
 	} else if de.isWireguardOnly {
 		if startWGPing {
@@ -1148,7 +1147,7 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
 		}
 	}
 	var err error
-	if hasUDPTransport && udpAddr.ap.IsValid() {
+	if hasUDPTransport && de.c.canUseUDP() && udpAddr.ap.IsValid() {
 		_, err = de.c.sendUDPBatch(flow, udpAddr, buffs, offset)
 
 		// If the error is known to indicate that the endpoint is no longer
@@ -1360,7 +1359,7 @@ const (
 // is interested in the result (such as a CLI "tailscale ping" or a c2n ping
 // request, etc)
 func (de *endpoint) startDiscoPingLocked(ep epAddr, now mono.Time, purpose discoPingPurpose, size int, resCB *pingResultAndCallback) {
-	if runtime.GOOS == "js" {
+	if !hasUDPTransport || !de.c.canUseUDP() {
 		return
 	}
 	if debugNeverDirectUDP() && !ep.vni.IsSet() && ep.ap.Addr() != tailcfg.DerpMagicIPAddr {
@@ -1437,7 +1436,7 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 			de.deleteEndpointLocked("sendPingsLocked", ep)
 			continue
 		}
-		if runtime.GOOS == "js" {
+		if !hasUDPTransport || !de.c.canUseUDP() {
 			continue
 		}
 		if !st.lastPing.IsZero() && now.Sub(st.lastPing) < discoPingInterval {
@@ -1490,7 +1489,7 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 // a WireGuard only endpoint and initiates an ICMP ping for useable
 // addresses.
 func (de *endpoint) sendWireGuardOnlyPingsLocked(now mono.Time) {
-	if !hasUDPTransport {
+	if !hasUDPTransport || !de.c.canUseUDP() {
 		return
 	}
 
@@ -1802,7 +1801,7 @@ func (de *endpoint) updateFromNode(n tailcfg.NodeView, heartbeatDisabled bool, p
 		de.derpAddr = newDerp
 	}
 
-	if hasUDPTransport {
+	if hasUDPTransport && de.c.canUseUDP() {
 		de.setEndpointsLocked(n.Endpoints())
 	}
 
@@ -2003,7 +2002,7 @@ func (de *endpoint) handlePongConnLocked(m *disco.Pong, di *discoInfo, src epAdd
 	de.c.reportExitNodePong(de.publicKey, now)
 	latency := now.Sub(sp.at)
 
-	if hasUDPTransport && !isDerp && !src.vni.IsSet() {
+	if hasUDPTransport && de.c.canUseUDP() && !isDerp && !src.vni.IsSet() {
 		// Note: we check vni.isSet() as relay [epAddr]'s are not stored in
 		// endpointState, they are either de.bestAddr or not.
 		st, ok := de.endpointState[sp.to.ap]
@@ -2040,7 +2039,7 @@ func (de *endpoint) handlePongConnLocked(m *disco.Pong, di *discoInfo, src epAdd
 
 	// Promote this pong response to our current best address if it's lower latency.
 	// TODO(bradfitz): decide how latency vs. preference order affects decision
-	if hasUDPTransport && !isDerp {
+	if hasUDPTransport && de.c.canUseUDP() && !isDerp {
 		thisPong := addrQuality{
 			epAddr:  sp.to,
 			latency: latency,
@@ -2199,8 +2198,8 @@ func betterAddr(a, b addrQuality) bool {
 // already sent to us via UDP, so their stateful firewall should be
 // open. Now we can Ping back and make it through.
 func (de *endpoint) handleCallMeMaybe(m *disco.CallMeMaybe) {
-	if runtime.GOOS == "js" {
-		// Nothing to do on js/wasm if we can't send UDP packets anyway.
+	if !hasUDPTransport || !de.c.canUseUDP() {
+		// Nothing to do if we can't send UDP packets anyway.
 		return
 	}
 	de.mu.Lock()

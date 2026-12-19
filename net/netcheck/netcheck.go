@@ -247,6 +247,13 @@ type Client struct {
 	// convenience it shares a signature with WriteToUDPAddrPort.
 	SendPacket func([]byte, netip.AddrPort) (int, error)
 
+	// PacketListener optionally supplies UDP sockets for the IPv6 loopback
+	// probe and, on js/wasm, enables STUN probing instead of forcing
+	// HTTP-only checks. When UDP probes receive no replies on js/wasm,
+	// GetReport still falls back to HTTP-only checks rather than raw TCP
+	// or ICMP.
+	PacketListener nettype.PacketListener
+
 	// SkipExternalNetwork controls whether the client should not try
 	// to reach things other than localhost. This is set to true
 	// in tests to avoid probing the local LAN's router, etc.
@@ -925,7 +932,7 @@ func (c *Client) GetReport(ctx context.Context, dm *tailcfg.DERPMap, opts *GetRe
 		c.curState = nil
 	}()
 
-	if runtime.GOOS == "js" || runtime.GOOS == "tamago" || (runtime.GOOS == "plan9" && hostinfo.IsInVM86()) {
+	if (runtime.GOOS == "js" && (!buildfeatures.HasUDPTransport || c.PacketListener == nil)) || runtime.GOOS == "tamago" || (runtime.GOOS == "plan9" && hostinfo.IsInVM86()) {
 		if onlySTUN {
 			return nil, errors.New("platform is restricted to HTTP, but OnlySTUN is set in opts")
 		}
@@ -939,7 +946,11 @@ func (c *Client) GetReport(ctx context.Context, dm *tailcfg.DERPMap, opts *GetRe
 
 	// See if IPv6 works at all, or if it's been hard disabled at the
 	// OS level.
-	v6udp, err := nettype.MakePacketListenerWithNetIP(netns.Listener(c.logf, c.NetMon)).ListenPacket(ctx, "udp6", "[::1]:0")
+	ln := c.PacketListener
+	if ln == nil {
+		ln = netns.Listener(c.logf, c.NetMon)
+	}
+	v6udp, err := nettype.MakePacketListenerWithNetIP(ln).ListenPacket(ctx, "udp6", "[::1]:0")
 	if err == nil {
 		rs.report.OSHasIPv6 = true
 		v6udp.Close()
@@ -1015,6 +1026,14 @@ func (c *Client) GetReport(ctx context.Context, dm *tailcfg.DERPMap, opts *GetRe
 	// UDP presumably being blocked, and we are not constrained to only STUN.
 	// TODO: this should be moved into the probePlan, using probeProto probeHTTPS.
 	if !rs.anyUDP() && ctx.Err() == nil && !onlySTUN {
+		if runtime.GOOS == "js" {
+			c.logf("netcheck: UDP is blocked, trying HTTP-only checks")
+			if err := c.runHTTPOnlyChecks(ctx, last, rs, dm); err != nil {
+				return nil, err
+			}
+			<-captivePortalDone
+			return c.finishAndStoreReport(rs, dm), nil
+		}
 		var wg sync.WaitGroup
 		var need []*tailcfg.DERPRegion
 		for rid, reg := range dm.Regions {
